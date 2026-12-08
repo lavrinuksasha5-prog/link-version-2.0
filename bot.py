@@ -3,7 +3,7 @@ import os
 import re
 import json
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from collections import Counter
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, ChatJoinRequest, ChatMemberUpdated, BufferedInputFile
@@ -12,7 +12,7 @@ from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
 from aiohttp import web
 
 # Импорты для уникализатора
-from PIL import Image, ImageEnhance, ImageFilter, ImageDraw
+from PIL import Image, ImageEnhance
 import piexif
 import random
 import io
@@ -21,8 +21,8 @@ import zipfile
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", 8080)) 
-SOURCE_CHANNEL_ID = -1004317755074 # Канал откуда берем ссылки
-STORAGE_CHANNEL_ID = -1004321624692 # Канал куда кидаем ссылки
+SOURCE_CHANNEL_ID = -1004317755074 
+STORAGE_CHANNEL_ID = -1004321624692
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -67,6 +67,34 @@ def load_messages():
 def save_messages(messages):
     with open(MESSAGES_FILE, "w", encoding="utf-8") as f: json.dump(messages, f, ensure_ascii=False, indent=2)
 
+# =====================================================================
+# --- ЕДИНАЯ ФУНКЦИЯ РАСЧЕТА ЦИКЛОВ (ИСПОЛЬЗУЕТСЯ ВЕЗДЕ) ---
+# =====================================================================
+def get_cycles():
+    """Возвращает словарь: { "YYYY-MM-DD": set(уникальные_заявки) }"""
+    if not REQUESTS_LOG_FILE.exists(): return {}
+    
+    with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: 
+        log_data = json.load(f)
+    
+    cycles = {}
+    for entry in log_data:
+        uid = entry.get("user_id", str(entry["timestamp"]))
+        # Безопасная конвертация в Киев (UTC+3)
+        dt_utc = datetime.fromtimestamp(entry["timestamp"], timezone.utc)
+        dt_kyiv = dt_utc + timedelta(hours=3)
+        
+        # СДВИГАЕМ ВРЕМЯ НА 07:00 (если до 7 утра, относим к прошлому дню)
+        if dt_kyiv.hour < 7:
+            dt_kyiv -= timedelta(days=1)
+            
+        cycle_key = dt_kyiv.strftime("%Y-%m-%d")
+        if cycle_key not in cycles: 
+            cycles[cycle_key] = set()
+        cycles[cycle_key].add((uid, entry["link"]))
+        
+    return cycles
+
 # --- СБОР СТАТИСТИКИ ---
 @dp.chat_join_request()
 async def handle_join_request(update: ChatJoinRequest):
@@ -89,7 +117,7 @@ async def handle_join_request(update: ChatJoinRequest):
         log_data.append({
             "link": link_name, 
             "user_id": user_id, 
-            "timestamp": int(datetime.now().timestamp())
+            "timestamp": int(datetime.now(timezone.utc).timestamp())
         })
         if len(log_data) > 10000: log_data = log_data[-10000:]
         
@@ -111,34 +139,24 @@ async def handle_user_join(update: ChatMemberUpdated):
 # --- КОМАНДА /report ---
 @dp.message(Command("report"))
 async def cmd_report(message: Message):
-    if not REQUESTS_LOG_FILE.exists():
+    cycles = get_cycles()
+    if not cycles:
         return await message.answer("Данных пока нет.")
         
-    with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
+    report_text = "📊 <b>Отчет по заявкам (с 07:00 до 07:00):</b>\n\n"
     
-    daily_unique = {}
-    total_unique = set()
-    
-    for entry in log_data:
-        uid = entry.get("user_id", str(entry["timestamp"]))
-        total_unique.add((uid, entry["link"]))
+    for cycle_key in sorted(cycles.keys(), reverse=True)[:7]:
+        date_obj = datetime.strptime(cycle_key, "%Y-%m-%d")
+        next_date = date_obj + timedelta(days=1)
+        period_str = f"{date_obj.strftime('%d.%m')} 07:00 — {next_date.strftime('%d.%m')} 07:00"
         
-        dt = datetime.utcfromtimestamp(entry["timestamp"]) + timedelta(hours=3)
+        users = cycles[cycle_key]
+        report_text += f"За {period_str}: {len(users)} заявок\n"
         
-        # СДВИГАЕМ ВРЕМЯ НА 16:55
-        if dt.hour < 16 or (dt.hour == 16 and dt.minute < 55):
-            dt = dt - timedelta(days=1)
-            
-        date_str = dt.strftime("%d.%m.%Y")
+    all_unique = set()
+    for users in cycles.values(): all_unique.update(users)
         
-        if date_str not in daily_unique: daily_unique[date_str] = set()
-        daily_unique[date_str].add((uid, entry["link"]))
-
-    report_text = "📊 <b>Отчет по заявкам:</b>\n\n"
-    for date_str, users in sorted(daily_unique.items(), reverse=True)[:7]:
-        report_text += f"За {date_str}: {len(users)} заявок\n"
-        
-    report_text += f"\n📈 <b>Всего за все время (уникальных):</b> {len(total_unique)} заявок"
+    report_text += f"\n📈 <b>Всего за все время (уникальных):</b> {len(all_unique)} заявок"
     
     stats = load_stats()
     old_base = 0
@@ -151,7 +169,7 @@ async def cmd_report(message: Message):
 
     await message.answer(report_text, parse_mode="HTML")
 
-# --- УНИКАЛИЗАТОР ФОТО (ВИЗУАЛЬНЫЙ + ЦИФРОВОЙ) ---
+# --- УНИКАЛИЗАТОР ФОТО ---
 @dp.message(F.photo)
 async def handle_unique_photo(message: Message):
     caption = message.caption or ""
@@ -166,7 +184,7 @@ async def handle_unique_photo(message: Message):
     if count < 1 or count > 100: 
         return await message.reply("❌ От 1 до 100 копий.")
 
-    msg = await message.reply(f"⚙️ Уникализирую {count} копий (Визуал + Цифра)...")
+    msg = await message.reply(f"⚙️ Уникализирую {count} копий...")
     photo = message.photo[-1]
     file = await bot.get_file(photo.file_id)
     file_bytes = await bot.download_file(file.file_path)
@@ -184,26 +202,21 @@ async def handle_unique_photo(message: Message):
             for i in range(1, count + 1):
                 img = original_img.copy()
                 
-                # 1. Визуальная уникализация
-                # 1.1. Поворот
                 angle = random.uniform(0.3, 2.7)
                 if random.choice([True, False]): angle = -angle
                 img = img.rotate(angle, resample=Image.BICUBIC, expand=False)
                 
-                # 1.2. Настройки (Яркость, Контраст, Цвет, Резкость)
                 img = ImageEnhance.Brightness(img).enhance(1.0 + random.uniform(-0.04, 0.04))
                 img = ImageEnhance.Contrast(img).enhance(1.0 + random.uniform(-0.05, 0.05))
                 img = ImageEnhance.Color(img).enhance(1.0 + random.uniform(-0.04, 0.05))
                 img = ImageEnhance.Sharpness(img).enhance(1.0 + random.uniform(-0.05, 0.05))
                 
-                # 1.3. Тепло (сдвиг каналов)
                 warmth = random.uniform(-0.03, 0.03)
                 r, g, b = img.split()
                 r = r.point(lambda x: min(255, int(x * (1 + warmth))))
                 b = b.point(lambda x: min(255, int(x * (1 - warmth))))
                 img = Image.merge("RGB", (r, g, b))
                 
-                # 1.4. Имитация фильтра (смешивание)
                 filter_choice = random.choice(['warm', 'cool', 'contrast', 'none'])
                 if filter_choice == 'warm':
                     filter_img = ImageEnhance.Color(img).enhance(1.1)
@@ -215,22 +228,17 @@ async def handle_unique_photo(message: Message):
                     filter_img = ImageEnhance.Contrast(img).enhance(1.15)
                     img = Image.blend(img, filter_img, random.uniform(0.2, 0.5))
                 
-                # 2. Цифровая уникализация
-                # 2.1. Добавляем шум (10 случайных пикселей)
                 for _ in range(10):
                     x = random.randint(0, img.width - 1)
                     y = random.randint(0, img.height - 1)
                     img.putpixel((x, y), (random.randint(0, 255), random.randint(0, 255), random.randint(0, 255)))
                 
-                # 2.2. Меняем разрешение на 1-2 пикселя
                 img = img.resize((img.width + random.choice([-1, 1]), img.height + random.choice([-1, 1])), Image.Resampling.LANCZOS)
                 
-                # 2.3. Стираем EXIF и сохраняем с разным качеством
                 img_byte_arr = io.BytesIO()
                 img.save(img_byte_arr, format='JPEG', quality=random.randint(85, 98), exif=piexif.dump({}))
                 img_byte_arr.seek(0)
                 
-                # 2.4. Уникализация имени
                 new_name = base_name
                 for _ in range(random.randint(1, 2)):
                     char_to_replace = random.choice(list(similar_chars.keys()))
@@ -265,55 +273,35 @@ async def handle_get_dashboard(request):
     stats = load_stats()
     total = sum(len(v.get("requests", [])) for v in stats.values())
     
-    today, yesterday = 0, 0
-    if REQUESTS_LOG_FILE.exists():
-        with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
-        now = datetime.utcnow() + timedelta(hours=3)
+    cycles = get_cycles()
+    
+    now_utc = datetime.now(timezone.utc)
+    now_kyiv = now_utc + timedelta(hours=3)
+    
+    if now_kyiv.hour < 7:
+        current_date = (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d")
+        yesterday_date = (now_kyiv - timedelta(days=2)).strftime("%Y-%m-%d")
+    else:
+        current_date = now_kyiv.strftime("%Y-%m-%d")
+        yesterday_date = (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d")
         
-        # СДВИГАЕМ ВРЕМЯ НА 16:55
-        if now.hour < 16 or (now.hour == 16 and now.minute < 55):
-            start_today = (now - timedelta(days=1)).replace(hour=16, minute=55, second=0, microsecond=0)
-        else:
-            start_today = now.replace(hour=16, minute=55, second=0, microsecond=0)
-            
-        start_yesterday = start_today - timedelta(days=1)
-        st, sy = int(start_today.timestamp()), int(start_yesterday.timestamp())
-        
-        today_users = set()
-        yest_users = set()
-        for e in log_data:
-            uid = e.get("user_id", str(e["timestamp"]))
-            if e["timestamp"] >= st: today_users.add((uid, e["link"]))
-            elif sy <= e["timestamp"] < st: yest_users.add((uid, e["link"]))
-        today = len(today_users)
-        yesterday = len(yest_users)
+    today = len(cycles.get(current_date, set()))
+    yesterday = len(cycles.get(yesterday_date, set()))
             
     return web.json_response({"total_requests": total, "today_requests": today, "yesterday_requests": yesterday}, headers={"Access-Control-Allow-Origin": "*"})
 
 async def handle_get_daily_report(request):
     report = {"history": []}
-    if not REQUESTS_LOG_FILE.exists(): return web.json_response(report, headers={"Access-Control-Allow-Origin": "*"})
-    with open(REQUESTS_LOG_FILE, "r", encoding="utf-8") as f: log_data = json.load(f)
+    cycles = get_cycles()
+    if not cycles: return web.json_response(report, headers={"Access-Control-Allow-Origin": "*"})
     
-    cycles = {}
-    for entry in log_data:
-        uid = entry.get("user_id", str(entry["timestamp"]))
-        dt = datetime.utcfromtimestamp(entry["timestamp"]) + timedelta(hours=3)
-        
-        # СДВИГАЕМ ВРЕМЯ НА 16:55
-        if dt.hour < 16 or (dt.hour == 16 and dt.minute < 55):
-            dt = dt - timedelta(days=1)
-            
-        cycle_key = dt.strftime("%Y-%m-%d")
-        if cycle_key not in cycles: cycles[cycle_key] = set()
-        cycles[cycle_key].add((uid, entry["link"]))
-        
-    now_kyiv = datetime.utcnow() + timedelta(hours=3)
+    now_utc = datetime.now(timezone.utc)
+    now_kyiv = now_utc + timedelta(hours=3)
     
-    if now_kyiv.hour < 16 or (now_kyiv.hour == 16 and now_kyiv.minute < 55):
-        current_cycle_date = (now_kyiv - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    if now_kyiv.hour < 7:
+        current_cycle_date = (now_kyiv - timedelta(days=1)).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     else:
-        current_cycle_date = now_kyiv.replace(hour=0, minute=0, second=0, microsecond=0)
+        current_cycle_date = now_kyiv.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
 
     if cycles:
         earliest_date = datetime.strptime(min(cycles.keys()), "%Y-%m-%d")
@@ -326,8 +314,7 @@ async def handle_get_daily_report(request):
         start_date = temp_date
         end_date = start_date + timedelta(days=1)
         
-        # Красиво выводим время 16:55 - 16:55
-        period_str = f"{start_date.strftime('%d.%m')} 16:55 — {end_date.strftime('%d.%m')} 16:55"
+        period_str = f"{start_date.strftime('%d.%m')} 07:00 — {end_date.strftime('%d.%m')} 07:00"
         
         cycle_users = cycles.get(cycle_key, set())
         total_in_cycle = len(cycle_users)
