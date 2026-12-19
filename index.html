@@ -446,7 +446,7 @@
                 <div class="stat-label">Вчера<br>(с 07:00)</div>
             </div>
         </div>
-        
+
         <input type="text" id="search-input" class="search-input" placeholder="Поиск по названию..." oninput="filterLinks()">
 
         <div class="header-container">
@@ -490,10 +490,11 @@
     </div>
 
     <script>
-        const tg = window.Telegram.WebApp; 
+        const tg = window.Telegram.WebApp;
         tg.expand();
-        // ССЫЛКА НА ТВОЙ СЕРВЕР RAILWAY
-        const API_URL = "https://worker-production-161836ce.up.railway.app"; 
+        // Если сайт отдаётся тем же Railway-сервисом, оставляем window.location.origin.
+        // Если сайт на отдельном хостинге — замени на "https://ТВОЙ-ДОМЕН.up.railway.app"
+        const API_URL = window.location.origin;
         let activeTab = 'stats';
         let isEditMode = false, selectedItems = new Set(), currentData = [], filteredData = [];
         let isFetchingStats = false, isFetchingDashboard = false;
@@ -564,9 +565,9 @@
         function renderList() {
             const listEl = document.getElementById('list');
             if (filteredData.length === 0) { listEl.innerHTML = "<div style='text-align:center; padding:20px; color:var(--hint);'>Ничего не найдено</div>"; return; }
-            
+
             filteredData.sort((a, b) => b.requests - a.requests);
-            
+
             listEl.innerHTML = filteredData.map(item => {
                 const isSel = selectedItems.has(item.name);
                 let displayName = item.name;
@@ -624,7 +625,7 @@
                             <div style="font-size: 13px; font-weight: 600; color: var(--hint);">${escapeAttr(cycle.period)}</div>
                             <div style="font-size: 17px; font-weight: 700; color: ${totalColor};">${cycle.total} заявок</div>
                         </div><div style="display: flex; flex-direction: column; gap: 7px;">`;
-                    if (cycle.details.length === 0) { html += `<div style="font-size: 13px; color: var(--hint); font-style: italic;">Нет заявок</div>`; } 
+                    if (cycle.details.length === 0) { html += `<div style="font-size: 13px; color: var(--hint); font-style: italic;">Нет заявок</div>`; }
                     else {
                         cycle.details.forEach(item => {
                             html += `<div style="display: flex; justify-content: space-between; font-size: 13px;"><div style="color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 70%;">${escapeAttr(item.link)}</div><div style="font-weight: 700; color: var(--success);">+${item.count}</div></div>`;
@@ -650,7 +651,7 @@
             document.getElementById('progress-area').style.display = 'block';
             document.getElementById('progress-fill').style.width = '0%';
             document.getElementById('progress-percent').innerText = '0%';
-            
+
             let totalLinks = tasks.reduce((sum, t) => sum + t.count, 0);
             let createdLinks = 0;
             let listHtml = '';
@@ -658,7 +659,7 @@
             document.getElementById('progress-list').innerHTML = listHtml;
 
             for (let task of tasks) {
-                const taskEl = document.getElementById(`task-${task.name}`);
+                const taskEl = document.querySelector(`#task-${CSS.escape(task.name)}`);
                 if (taskEl) { taskEl.classList.add('active'); taskEl.style.color = '#58a6ff'; taskEl.style.fontWeight = 'bold'; }
 
                 for (let i = 1; i <= task.count; i++) {
