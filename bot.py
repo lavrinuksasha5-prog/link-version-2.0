@@ -12,7 +12,7 @@ from pathlib import Path
 import piexif
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, ChatMemberUpdatedFilter, JOIN_TRANSITION
 from aiogram.types import BufferedInputFile, ChatJoinRequest, ChatMemberUpdated, Message
 from PIL import Image, ImageEnhance
@@ -22,6 +22,9 @@ TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", 8080))
 SOURCE_CHANNEL_ID = -1004317755074
 STORAGE_CHANNEL_ID = -1004321624692
+
+BASE_DIR = Path(__file__).resolve().parent
+INDEX_FILE = BASE_DIR / "index.html"
 
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
@@ -100,11 +103,9 @@ def get_cycles():
     cycles = {}
     for entry in log_data:
         uid = entry.get("user_id", str(entry["timestamp"]))
-        # Безопасная конвертация в Киев (UTC+3)
         dt_utc = datetime.fromtimestamp(entry["timestamp"], timezone.utc)
         dt_kyiv = dt_utc + timedelta(hours=3)
 
-        # СДВИГАЕМ ВРЕМЯ НА 07:00 (если до 7 утра, относим к прошлому дню)
         if dt_kyiv.hour < 7:
             dt_kyiv -= timedelta(days=1)
 
@@ -299,6 +300,14 @@ async def handle_unique_photo(message: Message):
         await msg.delete()
 
 
+# --- ОТДАЧА MINI APP ---
+async def handle_index(request):
+    if not INDEX_FILE.exists():
+        log(f"index.html не найден по пути: {INDEX_FILE}")
+        return web.Response(status=404, text="index.html not found")
+    return web.FileResponse(INDEX_FILE, headers={"Cache-Control": "no-cache"})
+
+
 # --- API ДЛЯ MINI APP ---
 async def handle_get_stats(request):
     stats, links = load_stats(), load_links()
@@ -356,10 +365,7 @@ async def handle_get_daily_report(request):
             tzinfo=None, hour=0, minute=0, second=0, microsecond=0
         )
 
-    if cycles:
-        earliest_date = datetime.strptime(min(cycles.keys()), "%Y-%m-%d")
-    else:
-        earliest_date = current_cycle_date
+    earliest_date = datetime.strptime(min(cycles.keys()), "%Y-%m-%d")
 
     temp_date = current_cycle_date
     while temp_date >= earliest_date:
@@ -609,8 +615,13 @@ async def handle_text_list(message: Message):
 
 
 async def main():
-    log(f"Старт бота | SOURCE={SOURCE_CHANNEL_ID} | STORAGE={STORAGE_CHANNEL_ID} | DATA={data_dir}")
+    log(
+        f"Старт бота | SOURCE={SOURCE_CHANNEL_ID} | STORAGE={STORAGE_CHANNEL_ID} "
+        f"| DATA={data_dir} | INDEX={INDEX_FILE}"
+    )
     app = web.Application()
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/index.html", handle_index)
     app.router.add_get("/api/stats", handle_get_stats)
     app.router.add_get("/api/dashboard", handle_get_dashboard)
     app.router.add_get("/api/daily_report", handle_get_daily_report)
